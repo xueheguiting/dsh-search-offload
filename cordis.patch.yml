@@ -1,0 +1,22 @@
+- insert:
+    - id: search-offload
+      name: '@local/dsh-search-offload'
+      config:
+        # 按顺序可选；工具参数 model 指定 id，不填用第一个。
+        # 两个端点对应两份启动脚本，同一时间只有一个在跑，换模型时不用改插件。
+        endpoints:
+          - id: qwen35
+            label: Qwen3.5-4B (18080)
+            baseURL: http://127.0.0.1:18080/v1
+            model: qwen3.5-local
+          - id: qwen2507
+            label: Qwen3-4B-2507 (18081)
+            baseURL: http://127.0.0.1:18081/v1
+            model: qwen3-4b-2507
+        maxResults: 8
+        maxMatches: 12
+        maxFiles: 2000
+        maxTokens: 700
+        timeoutMs: 120000
+        # 自动轮询：搜索完成后把任务写进系统提示主动提醒，取走即消失。
+        autoPoll: true

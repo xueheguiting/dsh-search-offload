@@ -1,0 +1,25 @@
+{
+  "name": "@local/dsh-search-offload",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Runs web and local-file searches on a local Qwen model in the background, so the main agent keeps working.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

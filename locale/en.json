@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Local search offload",
+    "description": "Runs web and local-file searches on a local Qwen model in the background, so the main agent can keep working while they finish.",
+    "detail": "docs/DETAIL.md"
+  }
+}
