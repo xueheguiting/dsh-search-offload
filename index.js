@@ -51,6 +51,33 @@ const TEXT_OUTPUT = {
 }
 
 /**
+ * Strip tracking parameters and cap length so a result stays actionable without
+ * dragging a 600-character session id into the caller's context.
+ * @param {string} raw - source URL.
+ * @returns {string} shortened URL, with a marker when it had to be cut.
+ */
+function shortUrl(raw) {
+  try {
+    const url = new URL(raw)
+    const drop = /^(utm_|from|spm|src|ref|bucket|ch|share|share_token|scene|timestamp|uc_param_str|h|q)$/i
+    for (const key of [...url.searchParams.keys()]) {
+      const value = url.searchParams.get(key) ?? ''
+      if (drop.test(key) || value.length > 60) url.searchParams.delete(key)
+    }
+    const query = url.searchParams.toString()
+    const trimmed = `${url.origin}${url.pathname}${query ? `?${query}` : ''}`
+    // A still-long URL keeps only its path: query junk costs more than it helps.
+    if (trimmed.length > 160) {
+      const bare = `${url.origin}${url.pathname}`
+      return bare.length > 160 ? `${bare.slice(0, 160)}…` : bare
+    }
+    return trimmed
+  } catch {
+    return raw.length > 160 ? `${raw.slice(0, 160)}…` : raw
+  }
+}
+
+/**
  * Resolve the merged configuration, filling defaults for anything omitted.
  * @param {object} config - the row's config from the patch.
  * @returns {object} resolved configuration.
@@ -72,6 +99,8 @@ function resolveConfig(config) {
     imageMaxBytes: input.imageMaxBytes ?? 8 * 1024 * 1024,
     ocrLimit: input.ocrLimit ?? 200,
     ocrTimeoutMs: input.ocrTimeoutMs ?? 60000,
+    // 结果里回传多少个可点的来源链接：多了省不下 token，少了没法直接拿去下载。
+    maxResultUrls: input.maxResultUrls ?? 4,
   }
 }
 
@@ -104,13 +133,18 @@ async function runWebSearch(ctx, query, maxResults, route, signal) {
   if (web === undefined) throw new Error('the web search service is not mounted in this profile')
   const result = await web.search({ query, maxResults, ...route }, signal)
   const sources = result.sources ?? []
-  if (sources.length === 0) return { block: '', count: 0 }
+  if (sources.length === 0) return { block: '', count: 0, items: [] }
   const block = sources.map((source, index) => {
     const title = source.title ?? source.url
     const body = (source.summary ?? source.snippet ?? '').replace(/\s+/gu, ' ').trim()
     return `[W${index + 1}] ${title}\n${source.url}\n${body}`
   }).join('\n\n')
-  return { block, count: sources.length }
+  const items = sources.map((source, index) => ({
+    marker: `W${index + 1}`,
+    title: source.title ?? shortUrl(source.url),
+    url: shortUrl(source.url),
+  }))
+  return { block, count: sources.length, items }
 }
 
 /**
@@ -211,7 +245,7 @@ export function apply(ctx, config) {
         if (scope === 'web' || scope === 'both') {
           const web = await runWebSearch(ctx, args.query, settings.maxResults, route, controller.signal)
           if (web.count > 0) blocks.push(web.block)
-          task.sources.push({ kind: 'web', label: `${web.count} 个网页结果` })
+          task.sources.push({ kind: 'web', label: `${web.count} 个网页结果`, items: web.items })
         }
         if (scope === 'local' || scope === 'both') {
           const root = args.path ?? await resolveRoot(ctx, exec)
@@ -424,7 +458,21 @@ export function apply(ctx, config) {
       if (isIndex) {
         return { id: task.id, status: task.status, text: `${task.answer}` }
       }
-      const sources = task.sources.map((source) => `- ${source.label}`).join('\n')
+      // 回传可直接使用的来源链接，否则主智能体还得重新搜一遍才拿得到 URL。
+      const lines = []
+      for (const source of task.sources) {
+        if (Array.isArray(source.items) && source.items.length > 0) {
+          for (const item of source.items.slice(0, settings.maxResultUrls)) {
+            const title = String(item.title ?? '').slice(0, 60)
+            // 没有标题时别把 URL 再抄一遍，白花 token。
+            const line = title === '' || title === item.url ? `- [${item.marker}] ${item.url}` : `- [${item.marker}] ${title} — ${item.url}`
+            lines.push(line)
+          }
+        } else {
+          lines.push(`- ${source.label}`)
+        }
+      }
+      const sources = lines.join('\n')
       return {
         id: task.id,
         status: task.status,
