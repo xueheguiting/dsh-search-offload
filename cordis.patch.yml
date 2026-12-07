@@ -4,15 +4,18 @@
       config:
         # 按顺序可选；工具参数 model 指定 id，不填用第一个。
         # 两个端点对应两份启动脚本，同一时间只有一个在跑，换模型时不用改插件。
+        # vision 决定这个端点能否承担 OCR。
         endpoints:
           - id: qwen35
             label: Qwen3.5-4B (18080)
             baseURL: http://127.0.0.1:18080/v1
             model: qwen3.5-local
+            vision: true
           - id: qwen2507
             label: Qwen3-4B-2507 (18081)
             baseURL: http://127.0.0.1:18081/v1
             model: qwen3-4b-2507
+            vision: false
         maxResults: 8
         maxMatches: 12
         maxFiles: 2000
@@ -20,3 +23,9 @@
         timeoutMs: 120000
         # 自动轮询：搜索完成后把任务写进系统提示主动提醒，取走即消失。
         autoPoll: true
+        # 图片 OCR 索引。建索引慢（每张 3-5 秒），搜索引是纯文本匹配。
+        # 不填 imageIndexPath 时落在 ~/.dsh/search-offload/image-index.json
+        imageMaxFiles: 5000
+        imageMaxBytes: 8388608
+        ocrLimit: 200
+        ocrTimeoutMs: 60000

@@ -15,6 +15,14 @@
  */
 import { searchLocal, formatLocalMatches } from './lib/local-search.js'
 import { askLocalModel } from './lib/summarize.js'
+import {
+  defaultIndexPath,
+  listImages,
+  ocrImage,
+  loadIndex,
+  saveIndex,
+  searchIndex,
+} from './lib/image-ocr.js'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'search-offload'
@@ -24,8 +32,8 @@ export const inject = ['tools']
 
 /** Endpoints the tool may use, in preference order. */
 const DEFAULT_ENDPOINTS = [
-  { id: 'qwen35', label: 'Qwen3.5-4B (18080)', baseURL: 'http://127.0.0.1:18080/v1', model: 'qwen3.5-local' },
-  { id: 'qwen2507', label: 'Qwen3-4B-2507 (18081)', baseURL: 'http://127.0.0.1:18081/v1', model: 'qwen3-4b-2507' },
+  { id: 'qwen35', label: 'Qwen3.5-4B (18080)', baseURL: 'http://127.0.0.1:18080/v1', model: 'qwen3.5-local', vision: true },
+  { id: 'qwen2507', label: 'Qwen3-4B-2507 (18081)', baseURL: 'http://127.0.0.1:18081/v1', model: 'qwen3-4b-2507', vision: false },
 ]
 
 /** Finished tasks kept for later inspection. */
@@ -58,6 +66,12 @@ function resolveConfig(config) {
     timeoutMs: input.timeoutMs ?? 120000,
     // 自动轮询：完成的搜索会在系统提示里主动报出来，省得主智能体忘记取。
     autoPoll: input.autoPoll ?? true,
+    // 图片 OCR 索引：建索引慢，搜索快。
+    imageIndexPath: input.imageIndexPath ?? defaultIndexPath(),
+    imageMaxFiles: input.imageMaxFiles ?? 5000,
+    imageMaxBytes: input.imageMaxBytes ?? 8 * 1024 * 1024,
+    ocrLimit: input.ocrLimit ?? 200,
+    ocrTimeoutMs: input.ocrTimeoutMs ?? 60000,
   }
 }
 
@@ -212,6 +226,15 @@ export function apply(ctx, config) {
           task.sources.push({ kind: 'local', label: `${files} 个本地文件（扫描 ${local.scanned} 个）` })
         }
 
+        if (scope === 'image') {
+          const index = await loadIndex(settings.imageIndexPath)
+          const hits = searchIndex(index, args.query, settings.maxMatches)
+          if (hits.length > 0) {
+            blocks.push(hits.map((hit, i) => `[I${i + 1}] ${hit.file}\n${hit.excerpt}`).join('\n\n'))
+          }
+          task.sources.push({ kind: 'image', label: `${hits.length} 张图片（索引共 ${Object.keys(index.entries).length} 条）` })
+        }
+
         if (blocks.length === 0) {
           task.answer = '没有检索到相关资料。可以换个关键词，或扩大搜索范围后重试。'
         } else {
@@ -239,6 +262,88 @@ export function apply(ctx, config) {
     return task
   }
 
+  // OCR 索引任务：遍历图片、逐张调视觉模型抽文字、落盘。慢，所以同样放后台。
+  const startIndexTask = (args, exec) => {
+    const endpoint = pickEndpoint(settings.endpoints, args.model)
+    if (endpoint.vision !== true) {
+      throw new Error(`端点 ${endpoint.id} 没有视觉能力，OCR 需要能读图的模型`)
+    }
+    const id = `idx${(++sequence).toString(36)}-${Date.now().toString(36).slice(-4)}`
+    const task = {
+      id,
+      kind: 'index',
+      query: `索引图片：${args.path}`,
+      scope: 'image',
+      endpoint: endpoint.id,
+      status: 'running',
+      startedAt: Date.now(),
+      finishedAt: undefined,
+      answer: undefined,
+      error: undefined,
+      sources: [],
+      progress: '准备中',
+    }
+    tasks.set(id, task)
+    prune()
+
+    task.promise = (async () => {
+      try {
+        const index = await loadIndex(settings.imageIndexPath)
+        const images = await listImages(args.path, {
+          maxFiles: settings.imageMaxFiles,
+          maxImageBytes: settings.imageMaxBytes,
+        })
+        const limit = Math.max(1, args.limit ?? settings.ocrLimit)
+
+        let skipped = 0
+        const pending = []
+        for (const image of images) {
+          const known = index.entries[image.file]
+          if (args.force !== true && known !== undefined && known.mtimeMs === image.mtimeMs && known.size === image.size) {
+            skipped += 1
+            continue
+          }
+          pending.push(image)
+        }
+
+        const batch = pending.slice(0, limit)
+        let added = 0
+        let failed = 0
+        for (let i = 0; i < batch.length; i += 1) {
+          task.progress = `${i + 1}/${batch.length}`
+          try {
+            const text = await ocrImage(endpoint, batch[i].file, settings.ocrTimeoutMs)
+            index.entries[batch[i].file] = {
+              mtimeMs: batch[i].mtimeMs,
+              size: batch[i].size,
+              text,
+              model: endpoint.id,
+              at: Date.now(),
+            }
+            added += 1
+          } catch {
+            failed += 1
+          }
+        }
+
+        await saveIndex(settings.imageIndexPath, index)
+        const total = Object.keys(index.entries).length
+        task.answer = `图片索引完成：新增 ${added}，跳过 ${skipped}（已索引且未修改），失败 ${failed}，本轮未处理 ${Math.max(0, pending.length - batch.length)}。索引共 ${total} 条，文件 ${settings.imageIndexPath}`
+        task.status = 'done'
+        task.unread = true
+      } catch (error) {
+        task.status = 'error'
+        task.unread = true
+        task.error = error instanceof Error ? error.message : String(error)
+      } finally {
+        task.finishedAt = Date.now()
+      }
+      return task
+    })()
+
+    return task
+  }
+
   ctx.tools.register({
     name: 'search_offload',
     description: 'Start a background search that a local model answers from web results and local files, and return immediately so you can keep working. Collect it later with search_offload_result.',
@@ -246,7 +351,7 @@ export function apply(ctx, config) {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'What to search for. Also the question the local model answers.' },
-        scope: { type: 'string', enum: ['web', 'local', 'both'], description: 'Where to look. Defaults to both.' },
+        scope: { type: 'string', enum: ['web', 'local', 'image', 'both'], description: 'Where to look: web, local text files, the OCR image index, or both (web + local). Defaults to both.' },
         path: { type: 'string', description: 'Directory for the local half; defaults to the session working directory.' },
         goal: { type: 'string', description: 'What to extract from the sources, when the query alone is ambiguous.' },
         model: { type: 'string', description: 'Configured local endpoint id; defaults to the first one.' },
@@ -263,8 +368,8 @@ export function apply(ctx, config) {
       if (typeof args.query !== 'string' || args.query.trim() === '') {
         throw new Error('query must be a non-empty string')
       }
-      if (args.scope !== undefined && !['web', 'local', 'both'].includes(args.scope)) {
-        throw new Error(`scope must be web, local, or both (got ${JSON.stringify(args.scope)})`)
+      if (args.scope !== undefined && !['web', 'local', 'image', 'both'].includes(args.scope)) {
+        throw new Error(`scope must be web, local, image, or both (got ${JSON.stringify(args.scope)})`)
       }
       const task = startTask({ ...args, query: args.query.trim() }, exec)
       const tail = settings.autoPoll ? '完成后会自动提醒你取结果。' : '完成后不会自动提醒，记得回来取。'
@@ -307,11 +412,17 @@ export function apply(ctx, config) {
 
       task.unread = false
       const elapsed = ((task.finishedAt ?? Date.now()) - task.startedAt) / 1000
+      const isIndex = task.kind === 'index'
+      const noun = isIndex ? '索引任务' : '搜索'
       if (task.status === 'running') {
-        return { id: task.id, status: task.status, text: `搜索 ${task.id} 仍在进行（已 ${elapsed.toFixed(0)} 秒）。` }
+        const progress = isIndex && task.progress ? `，进度 ${task.progress}` : ''
+        return { id: task.id, status: task.status, text: `${noun} ${task.id} 仍在进行（已 ${elapsed.toFixed(0)} 秒${progress}）。` }
       }
       if (task.status === 'error') {
-        return { id: task.id, status: task.status, text: `搜索 ${task.id} 失败：${task.error}` }
+        return { id: task.id, status: task.status, text: `${noun} ${task.id} 失败：${task.error}` }
+      }
+      if (isIndex) {
+        return { id: task.id, status: task.status, text: `${task.answer}` }
       }
       const sources = task.sources.map((source) => `- ${source.label}`).join('\n')
       return {
@@ -321,6 +432,39 @@ export function apply(ctx, config) {
       }
     },
     presentCall: (args) => ({ card: 'generic', title: `取搜索结果 ${args.id}`, kind: 'other' }),
+  })
+
+  ctx.tools.register({
+    name: 'search_offload_index_images',
+    description: 'OCR every image under a directory into a searchable index, in the background. Re-run later to pick up new or changed images. Needs a vision-capable endpoint.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Directory to index.' },
+        model: { type: 'string', description: 'Configured endpoint id that can read images; defaults to the first one.' },
+        limit: { type: 'integer', description: 'Maximum images OCRed in this run; defaults to the configured ocrLimit.' },
+        force: { type: 'boolean', description: 'Re-OCR images whose file has not changed.' },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: TEXT_OUTPUT,
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      if (typeof args.path !== 'string' || args.path.trim() === '') {
+        throw new Error('path must be a non-empty string')
+      }
+      const task = startIndexTask({ ...args, path: args.path.trim() }, exec)
+      return {
+        id: task.id,
+        status: task.status,
+        text: `已开始图片索引 ${task.id}（端点 ${task.endpoint}）。OCR 每张约 3-5 秒，可以继续别的工作，完成后用 search_offload_result 取 ${task.id}。`,
+      }
+    },
+    presentCall: (args) => ({ card: 'generic', title: `索引图片：${args.path}`, kind: 'other' }),
   })
 
   ctx.tools.register({
